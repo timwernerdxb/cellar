@@ -16,6 +16,10 @@ const SAKE_TYPES = ['Junmai', 'Ginjo', 'Daiginjo', 'Nigori', 'Sparkling Sake', '
 const SPIRIT_TYPES = ['Rum', 'Cognac', 'Brandy', 'Gin', 'Vodka', 'Other Spirit'];
 const API_KEY_STORAGE = 'vino_openai_key';
 
+// Names must be readable: labels in Japanese/Chinese/Korean/etc. get a
+// romanized / common English trade name, with the original script kept aside.
+const NAME_SCRIPT_RULE = `IMPORTANT: "name" and "producer" MUST be written in Latin script. If the label is in Japanese, Chinese, Korean or any other non-Latin script, use the common English/romanized trade name (e.g. 東洋美人 壱番纏 純米大吟醸 → name "Toyo Bijin Ichiban Matoi Junmai Daiginjo", producer "Toyo Bijin (Sumikawa Shuzo)"). Put the original-script name in "nameOriginal" (else null).`;
+
 function isWhiskey(type) { return WHISKEY_TYPES.includes(type); }
 function isWine(type) { return WINE_TYPES.includes(type); }
 function isTequila(type) { return TEQUILA_TYPES.includes(type); }
@@ -388,6 +392,7 @@ async function syncFromServer() {
     // Run migrations on freshly downloaded data (fix values, currency, etc.)
     runMigrations();
     renderDashboard(); renderCellar();
+    romanizeNonLatinNames(); // background: make old Japanese/etc. names readable
   } catch (err) {
     console.warn('Sync from server failed:', err.message);
   }
@@ -903,6 +908,61 @@ function runMigrations() {
   if (dirty && cellar.length > 0) saveCellar(cellar);
 }
 runMigrations();
+
+// ---- Romanize non-Latin names ----
+// Older scans saved names like "東洋美人 壱番纏 純米大吟醸". Convert those to a
+// readable Latin-script name once, keeping the original in nameOriginal.
+const NON_LATIN_RE = /[\u0370-\u03FF\u0400-\u04FF\u0590-\u06FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/;
+let romanizeRunning = false;
+async function romanizeNonLatinNames() {
+  if (romanizeRunning) return;
+  const apiKey = localStorage.getItem(API_KEY_STORAGE);
+  if (!apiKey) return;
+  const targets = [
+    ...cellar.map(item => ({ item, kind: 'bottle' })),
+    ...restaurantFinds.map(item => ({ item, kind: 'find' })),
+  ].filter(({ item }) => NON_LATIN_RE.test(item.name || '') || NON_LATIN_RE.test(item.producer || ''));
+  if (!targets.length) return;
+  romanizeRunning = true;
+  let changedBottles = false, changedFinds = false;
+  try {
+    for (let i = 0; i < targets.length; i += 15) {
+      const batch = targets.slice(i, i + 15);
+      const list = batch.map((t, idx) => `${idx + 1}. name: ${t.item.name || ''} | producer: ${t.item.producer || ''} | type: ${t.item.type || ''}`).join('\n');
+      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          messages: [{ role: 'user', content: `Convert each wine/sake/spirit below to its common English/romanized trade name in Latin script (Hepburn romanization for Japanese; e.g. 東洋美人 壱番纏 純米大吟醸 → "Toyo Bijin Ichiban Matoi Junmai Daiginjo"; producer 東洋美人 → "Toyo Bijin"). Keep fields that are already Latin script unchanged. Return ONLY a JSON array of {"name": string, "producer": string}, one per item, same order.\n\n${list}` }],
+          max_tokens: 1200,
+          temperature: 0,
+        })
+      });
+      if (!response.ok) break;
+      const data = await response.json();
+      const m = (data.choices?.[0]?.message?.content || '').match(/\[[\s\S]*\]/);
+      if (!m) break;
+      const out = JSON.parse(m[0]);
+      batch.forEach((t, idx) => {
+        const r = out[idx];
+        if (!r || typeof r.name !== 'string' || !r.name.trim() || NON_LATIN_RE.test(r.name)) return;
+        const it = t.item;
+        if (NON_LATIN_RE.test(it.name || '')) { it.nameOriginal = it.nameOriginal || it.name; it.name = r.name.trim(); }
+        if (NON_LATIN_RE.test(it.producer || '') && typeof r.producer === 'string' && r.producer.trim() && !NON_LATIN_RE.test(r.producer)) {
+          it.producerOriginal = it.producerOriginal || it.producer; it.producer = r.producer.trim();
+        }
+        if (t.kind === 'bottle') changedBottles = true; else changedFinds = true;
+      });
+    }
+  } catch (err) {
+    console.warn('Romanize names failed:', err.message);
+  } finally {
+    romanizeRunning = false;
+  }
+  if (changedBottles) { saveCellar(cellar); renderCellar(); }
+  if (changedFinds) { saveFinds(restaurantFinds); renderFinds(); }
+}
 
 // ---- Batch Critic Score Estimation ----
 async function runBatchScoring() {
@@ -2048,6 +2108,7 @@ function openWineModal(id) {
   body.innerHTML = `
     ${modalImgSrc ? `<img class="modal-bottle-image" src="${modalImgSrc}" alt="${escHTML(w.name)}" onerror="this.style.display='none'">` : ''}
     <h2 class="modal-wine-title"><button class="modal-fav-star${w.isFavorite ? ' active' : ''}" onclick="toggleFavoriteFromModal('${w.id}')">${w.isFavorite ? '&#9733;' : '&#9734;'}</button>${escHTML(w.name)}</h2>
+    ${w.nameOriginal ? `<p class="modal-wine-subtitle" style="margin-top:-0.25rem">${escHTML(w.nameOriginal)}</p>` : ''}
     <p class="modal-wine-subtitle">${escHTML(w.producer || '')} ${w.vintage ? '· ' + w.vintage : ''} · ${escHTML(w.region || '')}${w.age ? ' · ' + w.age + ' Year' : ''}${w.designation ? ' · ' + escHTML(w.designation) : ''}</p>
     <div class="modal-detail-grid">
       <div class="modal-detail-item"><label>Type</label><div class="value"><span class="wine-type-dot type-${w.type.replace(/\s/g, '')}" style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px"></span>${w.type}</div></div>
@@ -2317,8 +2378,9 @@ async function processLabelImage(dataUrl) {
           content: [
             { type: 'text', text: `Analyze this bottle label image. Extract all visible information AND use your knowledge of this specific product to fill in details not shown on the label. Return ONLY valid JSON:
 {
-  "name": "full product name",
-  "producer": "producer/brand/distillery/winery/brewery",
+  "name": "full product name (Latin script)",
+  "nameOriginal": "name in original script if non-Latin, else null",
+  "producer": "producer/brand/distillery/winery/brewery (Latin script)",
   "vintage": year as number or null,
   "type": one of "Red","White","Rosé","Sparkling","Champagne","Dessert","Fortified","Scotch","Bourbon","Irish","Japanese","Rye","Single Malt","Blended","Tennessee","Tequila","Mezcal","Junmai","Ginjo","Daiginjo","Nigori","Sparkling Sake","Sake","Rum","Cognac","Brandy","Gin","Vodka","Other Spirit" (for sake, map the full grade to the highest matching class: Junmai Daiginjo → "Daiginjo", Junmai Ginjo → "Ginjo" — read the kanji, e.g. 純米大吟醸 = Junmai Daiginjo; never downgrade a Daiginjo to "Junmai"),
   "category": "wine" or "whiskey" or "tequila" or "sake" or "spirit",
@@ -2335,7 +2397,8 @@ async function processLabelImage(dataUrl) {
   "drinkUntil": latest recommended drinking year or null,
   "notes": "brief tasting profile/description (2-3 sentences from your knowledge)" or null
 }
-Use your knowledge to estimate price, critic score, drinking window, grape/rice variety, tasting notes, and any other fields not visible on the label.` },
+Use your knowledge to estimate price, critic score, drinking window, grape/rice variety, tasting notes, and any other fields not visible on the label.
+${NAME_SCRIPT_RULE}` },
             { type: 'image_url', image_url: { url: dataUrl, detail: 'low' } }
           ]
         }],
@@ -2554,6 +2617,7 @@ function renderFinds() {
   if (search) {
     finds = finds.filter(f =>
       (f.name || '').toLowerCase().includes(search) ||
+      (f.nameOriginal || '').toLowerCase().includes(search) ||
       (f.producer || '').toLowerCase().includes(search) ||
       (f.region || '').toLowerCase().includes(search) ||
       (f.locationName || '').toLowerCase().includes(search) ||
@@ -2631,6 +2695,7 @@ function openFindModal(id) {
   body.innerHTML = `
     ${imgSrc ? `<img class="modal-bottle-image" src="${imgSrc}" alt="${escHTML(f.name)}" onerror="this.style.display='none'">` : ''}
     <h2 class="modal-wine-title">${escHTML(f.name || 'Unknown')}</h2>
+    ${f.nameOriginal ? `<p class="modal-wine-subtitle" style="margin-top:-0.25rem">${escHTML(f.nameOriginal)}</p>` : ''}
     <p class="modal-wine-subtitle">${escHTML(f.producer || '')} ${f.vintage ? '· ' + f.vintage : ''} ${f.region ? '· ' + escHTML(f.region) : ''}</p>
     <div class="modal-detail-grid">
       <div class="modal-detail-item"><label>Type</label><div class="value">${escHTML(f.type || '—')}</div></div>
@@ -2811,7 +2876,8 @@ async function processFindImage(dataUrl) {
         model: 'gpt-4o',
         messages: [{ role: 'user', content: [
           { type: 'text', text: `Analyze this bottle label. Extract info AND use your knowledge to fill gaps. Return ONLY valid JSON:
-{"name":"full name","producer":"producer/winery","vintage":year or null,"type":"Red/White/Rosé/Sparkling/Champagne/Dessert/Fortified/Scotch/Bourbon/Irish/Japanese/Rye/Single Malt/Blended/Tennessee/Tequila/Mezcal/Junmai/Ginjo/Daiginjo/Nigori/Sparkling Sake/Sake/Rum/Cognac/Brandy/Gin/Vodka/Other Spirit (sake: use highest matching grade — Junmai Daiginjo→Daiginjo, Junmai Ginjo→Ginjo; 純米大吟醸=Junmai Daiginjo)","category":"wine/whiskey/tequila/sake/spirit","grape":"varietal or null","region":"region, country","abv":ABV percentage as number or null,"polishingRate":rice polishing ratio (seimaibuai) % for sake as number or null,"notes":"brief tasting profile (2-3 sentences)" or null,"communityScore": 0-100 critic/community consensus score based on your knowledge (Vivino, Wine-Searcher, etc) or null if unknown}` },
+{"name":"full name (Latin script)","nameOriginal":"original-script name or null","producer":"producer/winery (Latin script)","vintage":year or null,"type":"Red/White/Rosé/Sparkling/Champagne/Dessert/Fortified/Scotch/Bourbon/Irish/Japanese/Rye/Single Malt/Blended/Tennessee/Tequila/Mezcal/Junmai/Ginjo/Daiginjo/Nigori/Sparkling Sake/Sake/Rum/Cognac/Brandy/Gin/Vodka/Other Spirit (sake: use highest matching grade — Junmai Daiginjo→Daiginjo, Junmai Ginjo→Ginjo; 純米大吟醸=Junmai Daiginjo)","category":"wine/whiskey/tequila/sake/spirit","grape":"varietal or null","region":"region, country","abv":ABV percentage as number or null,"polishingRate":rice polishing ratio (seimaibuai) % for sake as number or null,"notes":"brief tasting profile (2-3 sentences)" or null,"communityScore": 0-100 critic/community consensus score based on your knowledge (Vivino, Wine-Searcher, etc) or null if unknown}
+${NAME_SCRIPT_RULE}` },
           { type: 'image_url', image_url: { url: dataUrl, detail: 'low' } }
         ]}],
         max_tokens: 500,
@@ -2848,6 +2914,7 @@ async function processFindImage(dataUrl) {
     const find = {
       id: Date.now().toString() + Math.random().toString(36).substr(2, 4),
       name: data.name || 'Unknown',
+      nameOriginal: data.nameOriginal || null,
       producer: data.producer || '',
       type: data.type || 'Red',
       category: data.category || 'wine',
@@ -2967,8 +3034,9 @@ async function processScannerImage(dataUrl) {
         messages: [{ role: 'user', content: [
           { type: 'text', text: `Analyze this bottle label image. Extract all visible information AND use your knowledge of this specific product to fill in details not shown on the label. Return ONLY valid JSON:
 {
-  "name": "full product name",
-  "producer": "producer/brand/distillery/winery/brewery",
+  "name": "full product name (Latin script)",
+  "nameOriginal": "name in original script if non-Latin, else null",
+  "producer": "producer/brand/distillery/winery/brewery (Latin script)",
   "vintage": year as number or null,
   "type": one of "Red","White","Rosé","Sparkling","Champagne","Dessert","Fortified","Scotch","Bourbon","Irish","Japanese","Rye","Single Malt","Blended","Tennessee","Tequila","Mezcal","Junmai","Ginjo","Daiginjo","Nigori","Sparkling Sake","Sake","Rum","Cognac","Brandy","Gin","Vodka","Other Spirit" (for sake, map the full grade to the highest matching class: Junmai Daiginjo → "Daiginjo", Junmai Ginjo → "Ginjo" — read the kanji, e.g. 純米大吟醸 = Junmai Daiginjo; never downgrade a Daiginjo to "Junmai"),
   "category": "wine" or "whiskey" or "tequila" or "sake" or "spirit",
@@ -2985,7 +3053,8 @@ async function processScannerImage(dataUrl) {
   "drinkUntil": latest recommended drinking year or null,
   "notes": "tasting profile / flavour notes (2-3 sentences from your knowledge)" or null
 }
-Use your knowledge to estimate price, critic score, drinking window, grape/rice variety, tasting notes, and any other fields not visible on the label.` },
+Use your knowledge to estimate price, critic score, drinking window, grape/rice variety, tasting notes, and any other fields not visible on the label.
+${NAME_SCRIPT_RULE}` },
           { type: 'image_url', image_url: { url: dataUrl, detail: 'low' } }
         ]}],
         max_tokens: 700,
@@ -3071,6 +3140,7 @@ function renderScannerResult() {
         <div class="scanner-result-head">
           <div>
             <h2 class="scanner-result-title">${escHTML(d.name || 'Unknown bottle')}</h2>
+            ${d.nameOriginal ? `<p class="scanner-result-sub">${escHTML(d.nameOriginal)}</p>` : ''}
             <p class="scanner-result-sub">${escHTML(d.producer || '')}${d.vintage ? (d.producer ? ' · ' : '') + d.vintage : ''}</p>
           </div>
           ${score ? `<div class="scanner-score"><span class="scanner-score-num">${Math.round(score)}</span><span class="scanner-score-max">/100</span></div>` : ''}
@@ -3109,6 +3179,7 @@ function scannerAddAsFind() {
   const find = {
     id: Date.now().toString() + Math.random().toString(36).substr(2, 4),
     name: d.name || 'Unknown',
+    nameOriginal: d.nameOriginal || null,
     producer: d.producer || '',
     type: d.type || 'Red',
     category: d.category || 'wine',
