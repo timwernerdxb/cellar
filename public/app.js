@@ -28,10 +28,29 @@ function hasNoDrinkWindow(type) { return isSpiritOrWhiskey(type) && !isSake(type
 // Years after bottling a sake stays at its best: delicate, cloudy and sparkling styles fade first.
 // Ageable sake (koshu, or blends built to mature in bottle) gets a long window instead.
 const SAKE_AGEABLE_YEARS = 10;
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function sakeShelfYears(type, ageable) { return ageable ? SAKE_AGEABLE_YEARS : (type === 'Junmai' || type === 'Sake') ? 2 : 1; }
-function defaultSakeWindow(type, bottlingYear, ageable) {
+// With a bottling month the window is counted in months, which lets cloudy and sparkling sake get a shorter one.
+function sakeShelfMonths(type, ageable) {
+  if (ageable) return SAKE_AGEABLE_YEARS * 12;
+  if (type === 'Nigori' || type === 'Sparkling Sake') return 6;
+  return sakeShelfYears(type, false) * 12;
+}
+function parseMonth(v) { const m = parseInt(v); return m >= 1 && m <= 12 ? m : null; }
+// Default window from the bottling date. untilMonth is set only when the bottling month is known.
+function defaultSakeWindow(type, bottlingYear, ageable, bottlingMonth) {
   const year = parseInt(bottlingYear) || null;
-  return year ? { from: year, until: year + sakeShelfYears(type, ageable) } : { from: null, until: null };
+  if (!year) return { from: null, until: null, untilMonth: null };
+  const month = parseMonth(bottlingMonth);
+  if (!month) return { from: year, until: year + sakeShelfYears(type, ageable), untilMonth: null };
+  const end = (month - 1) + sakeShelfMonths(type, ageable);
+  return { from: year, until: year + Math.floor(end / 12), untilMonth: (end % 12) + 1 };
+}
+function formatBottled(w) {
+  const year = parseInt(w.vintage) || null;
+  if (!year) return '';
+  const month = parseMonth(w.bottledMonth);
+  return (month ? MONTH_NAMES[month - 1] + ' ' : '') + year;
 }
 // Sake saved before the ageable option existed has no flag, so fall back to the name for known ageing styles.
 const SAKE_AGEABLE_NAME = /\biwa\s*5\b|koshu|aged|古酒|熟成/i;
@@ -42,19 +61,21 @@ function isSakeAgeable(w) {
 // A sake's stored year only counts as its bottling year once it was read off the label or typed in.
 // Older scans guessed the year, and a window built on a guess would mislabel fresh bottles as past peak.
 function sakeBottlingYear(w) { return w.bottlingYearVerified ? (parseInt(w.vintage) || null) : null; }
-// Reads the year out of a scanned bottling date such as "2025-10"; null when the label showed none.
-function parseBottlingYear(v) {
-  const m = String(v || '').match(/(19|20)\d{2}/);
-  const y = m ? parseInt(m[0]) : null;
-  return y && y <= new Date().getFullYear() ? y : null;
+// Reads a scanned bottling date such as "2025-10" or "2025"; year is null when the label showed none.
+function parseBottlingDate(v) {
+  const m = String(v || '').match(/((?:19|20)\d{2})(?:\D+(\d{1,2}))?/);
+  const y = m ? parseInt(m[1]) : null;
+  if (!y || y > new Date().getFullYear()) return { year: null, month: null };
+  return { year: y, month: parseMonth(m[2]) };
 }
 // Applies a scan's bottling date to its result: a printed date sets the year and window, otherwise neither is trusted.
 function applySakeScanDates(d) {
   d.ageable = d.ageable === true;
-  const year = parseBottlingYear(d.bottlingDate);
+  const { year, month } = parseBottlingDate(d.bottlingDate);
   d.bottlingYearVerified = !!year;
   if (year) d.vintage = year;
-  const sw = defaultSakeWindow(d.type, year, d.ageable);
+  d.bottledMonth = year ? month : null;
+  const sw = defaultSakeWindow(d.type, year, d.ageable, month);
   d.drinkFrom = sw.from;
   d.drinkUntil = sw.until;
 }
@@ -62,16 +83,18 @@ function applySakeScanDates(d) {
 function getDrinkWindow(w) {
   let from = parseInt(w.drinkFrom) || null;
   let until = parseInt(w.drinkUntil) || null;
+  let untilMonth = null;
   if (isSake(w.type) && (!from || !until)) {
-    const d = defaultSakeWindow(w.type, sakeBottlingYear(w), isSakeAgeable(w));
+    const d = defaultSakeWindow(w.type, sakeBottlingYear(w), isSakeAgeable(w), w.bottledMonth);
     if (!from) from = until && d.from ? Math.min(d.from, until) : d.from;
-    if (!until) until = d.until && from ? Math.max(d.until, from) : d.until;
+    if (!until) { until = d.until && from ? Math.max(d.until, from) : d.until; untilMonth = d.untilMonth; }
   }
-  return { from, until };
+  return { from, until, untilMonth };
 }
 function isInDrinkWindow(w, year) {
-  const { from, until } = getDrinkWindow(w);
+  const { from, until, untilMonth } = getDrinkWindow(w);
   if (isSake(w.type) && !until) return false;
+  if (untilMonth && year === until) return new Date().getMonth() + 1 <= untilMonth;
   return year >= (from || 0) && year <= (until || 9999);
 }
 
@@ -1210,11 +1233,11 @@ function setAddCategory(cat, btn) {
   else sel.value = 'Red';
 }
 
-// Ticking "ageable" swaps the suggested window, so refill the inputs from the bottling year.
+// Ticking "ageable" or picking a bottling month changes the suggested window, so refill the inputs.
 function onSakeAgeableChange() {
   const type = document.getElementById('wineType').value;
   if (!isSake(type)) return;
-  const sw = defaultSakeWindow(type, document.getElementById('wineVintage').value, document.getElementById('sakeAgeable').checked);
+  const sw = defaultSakeWindow(type, document.getElementById('wineVintage').value, document.getElementById('sakeAgeable').checked, document.getElementById('sakeBottledMonth').value);
   if (!sw.from) return;
   document.getElementById('wineDrinkFrom').value = sw.from;
   document.getElementById('wineDrinkUntil').value = sw.until;
@@ -1352,6 +1375,13 @@ function getDrinkStatus(w) {
     // Sake is at its best fresh: no "too young" phase, and the last year of the window is a nudge to open it.
     if (!win.until) return { class: 'early', label: 'Date Unknown' };
     if (win.from && now < win.from) return { class: 'early', label: 'Too Early' };
+    if (win.untilMonth) {
+      // Bottling month known: count the months left instead of whole years
+      const left = (win.until * 12 + win.untilMonth) - (now * 12 + new Date().getMonth() + 1);
+      if (left < 0) return { class: 'past', label: 'Past Peak' };
+      if (left <= (isSakeAgeable(w) ? 12 : 3)) return { class: 'ready', label: 'Drink Soon' };
+      return { class: 'peak', label: 'At Peak' };
+    }
     if (now > win.until) return { class: 'past', label: 'Past Peak' };
     if (now === win.until && win.from && win.until > win.from) return { class: 'ready', label: 'Drink Soon' };
     return { class: 'peak', label: 'At Peak' };
@@ -1809,8 +1839,10 @@ function addBottle(event) {
   const noWindow = hasNoDrinkWindow(type);
   const formYear = parseInt(document.getElementById('wineVintage').value) || null;
   // A year the user typed or changed is confirmed; one carried over untouched keeps its earlier standing.
+  const formMonth = isSake(type) && formYear ? parseMonth(document.getElementById('sakeBottledMonth').value) : null;
+  // Picking a month also confirms the year it belongs to.
   const bottlingYearVerified = isSake(type) && !!formYear &&
-    (!formBottlingBaseline || formBottlingBaseline.verified || formBottlingBaseline.year !== formYear);
+    (!formBottlingBaseline || formBottlingBaseline.verified || formBottlingBaseline.year !== formYear || !!formMonth);
 
   const bottle = {
     id: editingBottleId || Date.now().toString(),
@@ -1837,12 +1869,19 @@ function addBottle(event) {
     polishingRateAuto: false,
     ageable: isSake(type) && document.getElementById('sakeAgeable').checked,
     bottlingYearVerified,
+    bottledMonth: formMonth,
     currency: 'USD',
     size: '750ml',
     imageUrl: pendingBottleImage || null,
     status: 'active',
     consumptionHistory: [],
   };
+
+  if (isSake(type) && bottlingYearVerified) {
+    // Years that only repeat the suggested window stay unsaved, so the window keeps following the bottling date.
+    const sw = defaultSakeWindow(type, formYear, bottle.ageable, formMonth);
+    if (bottle.drinkFrom === sw.from && bottle.drinkUntil === sw.until) { bottle.drinkFrom = null; bottle.drinkUntil = null; }
+  }
 
   if (editingBottleId) {
     // Editing: preserve fields not in the form
@@ -1943,6 +1982,7 @@ function editBottle(id) {
   if (w.abv) document.getElementById('whiskeyAbv').value = w.abv;
   if (w.polishingRate) document.getElementById('sakePolish').value = w.polishingRate;
   document.getElementById('sakeAgeable').checked = isSake(w.type) && isSakeAgeable(w);
+  document.getElementById('sakeBottledMonth').value = parseMonth(w.bottledMonth) || '';
   formBottlingBaseline = { year: parseInt(w.vintage) || null, verified: !!w.bottlingYearVerified };
 
   // Show existing bottle image
@@ -2086,7 +2126,7 @@ function renderTimeline() {
       return `<div class="timeline-item" onclick="openWineModal('${w.id}')">
         <div class="timeline-status-indicator too-early"></div>
         <div class="timeline-info"><div class="name">${escHTML(w.name)}</div><div class="meta">${escHTML(w.type)}</div></div>
-        <div class="timeline-window"><div class="years" style="color:var(--text-muted)">Date unknown</div><div class="label">Edit to set bottling year</div></div>
+        <div class="timeline-window"><div class="years" style="color:var(--text-muted)">Date unknown</div><div class="label">Open to set bottling date</div></div>
       </div>`;
     }
 
@@ -2142,11 +2182,12 @@ function openWineModal(id) {
       <div class="modal-detail-item"><label>${w.size ? 'Size' : 'Location'}</label><div class="value">${escHTML(w.size || w.location || '—')}</div></div>
       ${hasNoDrinkWindow(w.type)
         ? `<div class="modal-detail-item"><label>Age Statement</label><div class="value">${w.age ? w.age + ' Years' : 'NAS'}</div></div>`
-        : `<div class="modal-detail-item"><label>Drink Window${isSake(w.type) && isSakeAgeable(w) ? ' · Ageable' : ''}</label><div class="value">${win.from && win.until ? win.from + ' – ' + win.until : (isSake(w.type) ? 'Bottling year not confirmed' : '—')} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
+        : `<div class="modal-detail-item"><label>Drink Window${isSake(w.type) && isSakeAgeable(w) ? ' · Ageable' : ''}</label><div class="value">${win.from && win.until ? (win.untilMonth ? `Best by ${MONTH_NAMES[win.untilMonth - 1]} ${win.until}` : win.from + ' – ' + win.until) : (isSake(w.type) ? 'Set the bottling date' : '—')} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
       }
       <div class="modal-detail-item"><label>Rating</label><div class="value" style="color:var(--gold)">${w.rating ? '★'.repeat(w.rating) + '☆'.repeat(5 - w.rating) : '<span style="color:var(--text-muted)">Not rated</span>'}</div></div>
       <div class="modal-detail-item"><label>Purchase Price</label><div class="value">${purchasePrice ? currSym + purchasePrice.toFixed(0) : '—'}</div></div>
       <div class="modal-detail-item"><label>Est. Market Value</label><div class="value" style="color:var(--success);font-weight:600">${currSym}${marketVal.toLocaleString(undefined, { maximumFractionDigits: 0 })}${appreciation !== null ? ` <span style="font-size:0.75rem;margin-left:4px;color:${parseFloat(appreciation) >= 0 ? 'var(--success)' : 'var(--danger)'}">${parseFloat(appreciation) >= 0 ? '+' : ''}${appreciation}%</span>` : ''}</div></div>
+      ${isSake(w.type) ? `<div class="modal-detail-item"><label>Bottled</label><div class="value" id="sakeBottledValue">${sakeBottlingYear(w) ? formatBottled(w) : '<span style="color:var(--text-muted)">Not set</span>'} <a href="#" onclick="editSakeBottling('${w.id}');return false" style="font-size:0.75rem;margin-left:6px">${sakeBottlingYear(w) ? 'Change' : 'Set'}</a></div></div>` : ''}
       ${isSake(w.type) ? `<div class="modal-detail-item"><label>Polishing Rate</label><div class="value">${w.polishingRate ? w.polishingRate + '% seimaibuai' : '—'} <a href="#" onclick="recheckBottlePolish('${w.id}');return false" style="font-size:0.72rem;margin-left:6px;color:var(--accent)">re-check</a></div></div>` : ''}
       ${w.appellation && w.appellation !== 'Unknown' ? `<div class="modal-detail-item"><label>Appellation</label><div class="value">${escHTML(w.appellation)}</div></div>` : ''}
       ${w.communityScore ? `<div class="modal-detail-item"><label>Community Score</label><div class="value">${w.communityScore}/100</div></div>` : ''}
@@ -2550,6 +2591,7 @@ function populateFormFromScan(data) {
   if (data.abv) document.getElementById('whiskeyAbv').value = data.abv;
   if (data.polishingRate) document.getElementById('sakePolish').value = data.polishingRate;
   document.getElementById('sakeAgeable').checked = !!data.ageable;
+  document.getElementById('sakeBottledMonth').value = parseMonth(data.bottledMonth) || '';
   formBottlingBaseline = { year: parseInt(data.vintage) || null, verified: !!data.bottlingYearVerified };
   if (data.notes) document.getElementById('wineNotes').value = data.notes;
   // Store AI-estimated critic score (out of 100)
@@ -2766,6 +2808,35 @@ async function recheckBottlePolish(id) {
   }
 }
 
+// Swap the detail view's "Bottled" value for a year input and optional month picker
+function editSakeBottling(id) {
+  const w = cellar.find(b => b.id === id);
+  const cell = document.getElementById('sakeBottledValue');
+  if (!w || !cell) return;
+  const month = parseMonth(w.bottledMonth);
+  const thisYear = new Date().getFullYear();
+  cell.innerHTML = `<div style="display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap">
+    <select id="sakeBottledMonthQuick" style="width:auto;padding:0.3rem 0.4rem"><option value="">Month (optional)</option>${MONTH_NAMES.map((n, i) => `<option value="${i + 1}"${month === i + 1 ? ' selected' : ''}>${n}</option>`).join('')}</select>
+    <input type="number" id="sakeBottledYearQuick" value="${parseInt(w.vintage) || ''}" placeholder="Year" min="1950" max="${thisYear}" style="width:5.5rem;padding:0.3rem 0.4rem">
+    <button class="btn btn-primary btn-sm" onclick="saveSakeBottling('${w.id}')">Save</button>
+  </div>`;
+  document.getElementById('sakeBottledYearQuick').focus();
+}
+
+function saveSakeBottling(id) {
+  const w = cellar.find(b => b.id === id);
+  if (!w) return;
+  const year = parseInt(document.getElementById('sakeBottledYearQuick').value) || null;
+  if (!year || year < 1950 || year > new Date().getFullYear()) { showToast('Enter the bottling year from the label'); return; }
+  w.vintage = year;
+  w.bottledMonth = parseMonth(document.getElementById('sakeBottledMonthQuick').value);
+  w.bottlingYearVerified = true;
+  saveCellar(cellar);
+  renderCellar(); renderTimeline(); renderDashboard();
+  openWineModal(id);
+  showToast(`Bottled ${formatBottled(w)} — ${getDrinkStatus(w).label}`);
+}
+
 // Force a fresh web lookup of a find's polishing rate, bypassing the verified flag
 async function recheckFindPolish(id) {
   const f = restaurantFinds.find(x => x.id === id);
@@ -2815,6 +2886,7 @@ function addFindToCellar(id) {
   if (f.abv) document.getElementById('whiskeyAbv').value = f.abv;
   if (f.polishingRate) document.getElementById('sakePolish').value = f.polishingRate;
   document.getElementById('sakeAgeable').checked = !!f.ageable;
+  document.getElementById('sakeBottledMonth').value = parseMonth(f.bottledMonth) || '';
   formBottlingBaseline = { year: parseInt(f.vintage) || null, verified: !!f.bottlingYearVerified };
   if (f.notes) document.getElementById('wineNotes').value = f.notes;
   if (f.imageUrl) {
@@ -2954,6 +3026,7 @@ async function processFindImage(dataUrl) {
       polishingRateAuto: false,
       ageable: data.category === 'sake' && data.ageable === true,
       bottlingYearVerified: data.bottlingYearVerified === true,
+      bottledMonth: parseMonth(data.bottledMonth),
       notes: data.notes || '',
       communityScore: data.communityScore || null,
       imageUrl: await uploadBottleImage(dataUrl),
@@ -3222,6 +3295,7 @@ function scannerAddAsFind() {
     polishingRateAuto: false,
     ageable: d.category === 'sake' && d.ageable === true,
     bottlingYearVerified: d.bottlingYearVerified === true,
+    bottledMonth: parseMonth(d.bottledMonth),
     notes: d.notes || '',
     communityScore: d.criticScore || d.communityScore || null,
     imageUrl: lastScanResult.imageUrl,
