@@ -33,12 +33,37 @@ function defaultSakeWindow(type, bottlingYear, ageable) {
   const year = parseInt(bottlingYear) || null;
   return year ? { from: year, until: year + sakeShelfYears(type, ageable) } : { from: null, until: null };
 }
+// Sake saved before the ageable option existed has no flag, so fall back to the name for known ageing styles.
+const SAKE_AGEABLE_NAME = /\biwa\s*5\b|koshu|aged|古酒|熟成/i;
+function isSakeAgeable(w) {
+  if (typeof w.ageable === 'boolean') return w.ageable;
+  return SAKE_AGEABLE_NAME.test(`${w.name || ''} ${w.designation || ''}`);
+}
+// A sake's stored year only counts as its bottling year once it was read off the label or typed in.
+// Older scans guessed the year, and a window built on a guess would mislabel fresh bottles as past peak.
+function sakeBottlingYear(w) { return w.bottlingYearVerified ? (parseInt(w.vintage) || null) : null; }
+// Reads the year out of a scanned bottling date such as "2025-10"; null when the label showed none.
+function parseBottlingYear(v) {
+  const m = String(v || '').match(/(19|20)\d{2}/);
+  const y = m ? parseInt(m[0]) : null;
+  return y && y <= new Date().getFullYear() ? y : null;
+}
+// Applies a scan's bottling date to its result: a printed date sets the year and window, otherwise neither is trusted.
+function applySakeScanDates(d) {
+  d.ageable = d.ageable === true;
+  const year = parseBottlingYear(d.bottlingDate);
+  d.bottlingYearVerified = !!year;
+  if (year) d.vintage = year;
+  const sw = defaultSakeWindow(d.type, year, d.ageable);
+  d.drinkFrom = sw.from;
+  d.drinkUntil = sw.until;
+}
 // Effective drink window: the saved years, or for sake a default derived from the bottling year.
 function getDrinkWindow(w) {
   let from = parseInt(w.drinkFrom) || null;
   let until = parseInt(w.drinkUntil) || null;
   if (isSake(w.type) && (!from || !until)) {
-    const d = defaultSakeWindow(w.type, w.vintage, w.ageable);
+    const d = defaultSakeWindow(w.type, sakeBottlingYear(w), isSakeAgeable(w));
     if (!from) from = until && d.from ? Math.min(d.from, until) : d.from;
     if (!until) until = d.until && from ? Math.max(d.until, from) : d.until;
   }
@@ -46,6 +71,7 @@ function getDrinkWindow(w) {
 }
 function isInDrinkWindow(w, year) {
   const { from, until } = getDrinkWindow(w);
+  if (isSake(w.type) && !until) return false;
   return year >= (from || 0) && year <= (until || 9999);
 }
 
@@ -901,6 +927,8 @@ let selectedTastingWineId = null;
 let currentRating = 0;
 let addCategory = 'wine';
 let editingBottleId = null;
+// Year the add form was filled with and whether it is a confirmed bottling year; null for a blank form.
+let formBottlingBaseline = null;
 
 // Data starts empty — loaded from server after login
 
@@ -1322,7 +1350,7 @@ function getDrinkStatus(w) {
   const win = getDrinkWindow(w);
   if (isSake(w.type)) {
     // Sake is at its best fresh: no "too young" phase, and the last year of the window is a nudge to open it.
-    if (!win.until) return { class: 'ready', label: 'Ready' };
+    if (!win.until) return { class: 'early', label: 'Date Unknown' };
     if (win.from && now < win.from) return { class: 'early', label: 'Too Early' };
     if (now > win.until) return { class: 'past', label: 'Past Peak' };
     if (now === win.until && win.from && win.until > win.from) return { class: 'ready', label: 'Drink Soon' };
@@ -1779,6 +1807,10 @@ function addBottle(event) {
   const type = document.getElementById('wineType').value;
   const isSW = isSpiritOrWhiskey(type);
   const noWindow = hasNoDrinkWindow(type);
+  const formYear = parseInt(document.getElementById('wineVintage').value) || null;
+  // A year the user typed or changed is confirmed; one carried over untouched keeps its earlier standing.
+  const bottlingYearVerified = isSake(type) && !!formYear &&
+    (!formBottlingBaseline || formBottlingBaseline.verified || formBottlingBaseline.year !== formYear);
 
   const bottle = {
     id: editingBottleId || Date.now().toString(),
@@ -1804,6 +1836,7 @@ function addBottle(event) {
     polishingRate: isSake(type) ? (parseInt(document.getElementById('sakePolish').value) || null) : null,
     polishingRateAuto: false,
     ageable: isSake(type) && document.getElementById('sakeAgeable').checked,
+    bottlingYearVerified,
     currency: 'USD',
     size: '750ml',
     imageUrl: pendingBottleImage || null,
@@ -1871,6 +1904,7 @@ function addBottle(event) {
 
   saveCellar(cellar);
   document.getElementById('addWineForm').reset();
+  formBottlingBaseline = null;
   document.getElementById('wineQuantity').value = 1;
   pendingBottleImage = null;
   pendingScanRating = null;
@@ -1908,7 +1942,8 @@ function editBottle(id) {
   if (w.age) document.getElementById('whiskeyAge').value = w.age;
   if (w.abv) document.getElementById('whiskeyAbv').value = w.abv;
   if (w.polishingRate) document.getElementById('sakePolish').value = w.polishingRate;
-  document.getElementById('sakeAgeable').checked = !!w.ageable;
+  document.getElementById('sakeAgeable').checked = isSake(w.type) && isSakeAgeable(w);
+  formBottlingBaseline = { year: parseInt(w.vintage) || null, verified: !!w.bottlingYearVerified };
 
   // Show existing bottle image
   if (w.imageUrl) {
@@ -2022,7 +2057,7 @@ function renderTimeline() {
   const now = new Date().getFullYear();
   let wines = cellar.filter(w => {
     const win = getDrinkWindow(w);
-    return win.from || win.until || hasNoDrinkWindow(w.type);
+    return win.from || win.until || hasNoDrinkWindow(w.type) || isSake(w.type);
   });
 
   wines.sort((a, b) => {
@@ -2046,6 +2081,14 @@ function renderTimeline() {
   container.innerHTML = wines.map(w => {
     const status = getDrinkStatus(w);
     const win = getDrinkWindow(w);
+
+    if (isSake(w.type) && !win.until) {
+      return `<div class="timeline-item" onclick="openWineModal('${w.id}')">
+        <div class="timeline-status-indicator too-early"></div>
+        <div class="timeline-info"><div class="name">${escHTML(w.name)}</div><div class="meta">${escHTML(w.type)}</div></div>
+        <div class="timeline-window"><div class="years" style="color:var(--text-muted)">Date unknown</div><div class="label">Edit to set bottling year</div></div>
+      </div>`;
+    }
 
     if (hasNoDrinkWindow(w.type)) {
       return `<div class="timeline-item" onclick="openWineModal('${w.id}')">
@@ -2099,7 +2142,7 @@ function openWineModal(id) {
       <div class="modal-detail-item"><label>${w.size ? 'Size' : 'Location'}</label><div class="value">${escHTML(w.size || w.location || '—')}</div></div>
       ${hasNoDrinkWindow(w.type)
         ? `<div class="modal-detail-item"><label>Age Statement</label><div class="value">${w.age ? w.age + ' Years' : 'NAS'}</div></div>`
-        : `<div class="modal-detail-item"><label>Drink Window${w.ageable ? ' · Ageable' : ''}</label><div class="value">${win.from && win.until ? win.from + ' – ' + win.until : '—'} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
+        : `<div class="modal-detail-item"><label>Drink Window${isSake(w.type) && isSakeAgeable(w) ? ' · Ageable' : ''}</label><div class="value">${win.from && win.until ? win.from + ' – ' + win.until : (isSake(w.type) ? 'Bottling year not confirmed' : '—')} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
       }
       <div class="modal-detail-item"><label>Rating</label><div class="value" style="color:var(--gold)">${w.rating ? '★'.repeat(w.rating) + '☆'.repeat(5 - w.rating) : '<span style="color:var(--text-muted)">Not rated</span>'}</div></div>
       <div class="modal-detail-item"><label>Purchase Price</label><div class="value">${purchasePrice ? currSym + purchasePrice.toFixed(0) : '—'}</div></div>
@@ -2362,7 +2405,8 @@ async function processLabelImage(dataUrl) {
 {
   "name": "full product name",
   "producer": "producer/brand/distillery/winery/brewery",
-  "vintage": year as number or null (for sake, the bottling year from 製造年月 on the label, e.g. "25.10" or "2025.10" → 2025, 令和7年 → 2025),
+  "vintage": year as number or null,
+  "bottlingDate": for sake only, the bottling date actually printed on the label (製造年月, "bottled", e.g. "25.10" → "2025-10", 令和7年10月 → "2025-10") as "YYYY-MM" or "YYYY"; null if it is not legible in the photo or not sake — never guess this,
   "type": one of "Red","White","Rosé","Sparkling","Champagne","Dessert","Fortified","Scotch","Bourbon","Irish","Japanese","Rye","Single Malt","Blended","Tennessee","Tequila","Mezcal","Junmai","Ginjo","Daiginjo","Nigori","Sparkling Sake","Sake","Rum","Cognac","Brandy","Gin","Vodka","Other Spirit" (for sake, map the full grade to the highest matching class: Junmai Daiginjo → "Daiginjo", Junmai Ginjo → "Ginjo" — read the kanji, e.g. 純米大吟醸 = Junmai Daiginjo; never downgrade a Daiginjo to "Junmai"),
   "category": "wine" or "whiskey" or "tequila" or "sake" or "spirit",
   "grape": "grape varietal, or rice type for sake (e.g. Yamada Nishiki), or grain/base ingredient for spirits" or null,
@@ -2408,11 +2452,8 @@ Use your knowledge to estimate price, critic score, drinking window, grape/rice 
       extracted.drinkUntil = extracted.vintage + (extracted.type === 'Red' ? 15 : extracted.type === 'White' ? 5 : 10);
     }
     if (extracted.category === 'sake') {
-      // Sake windows come from the bottling year, not the model's wine-style guess
-      extracted.ageable = extracted.ageable === true;
-      const sw = defaultSakeWindow(extracted.type, extracted.vintage, extracted.ageable);
-      extracted.drinkFrom = sw.from;
-      extracted.drinkUntil = sw.until;
+      // Sake windows come from the bottling date printed on the label, never from a guessed year
+      applySakeScanDates(extracted);
     } else if (extracted.category !== 'wine') {
       extracted.drinkFrom = null;
       extracted.drinkUntil = null;
@@ -2509,6 +2550,7 @@ function populateFormFromScan(data) {
   if (data.abv) document.getElementById('whiskeyAbv').value = data.abv;
   if (data.polishingRate) document.getElementById('sakePolish').value = data.polishingRate;
   document.getElementById('sakeAgeable').checked = !!data.ageable;
+  formBottlingBaseline = { year: parseInt(data.vintage) || null, verified: !!data.bottlingYearVerified };
   if (data.notes) document.getElementById('wineNotes').value = data.notes;
   // Store AI-estimated critic score (out of 100)
   pendingScanRating = data.criticScore ? Math.min(100, Math.max(1, Math.round(data.criticScore))) : null;
@@ -2773,6 +2815,7 @@ function addFindToCellar(id) {
   if (f.abv) document.getElementById('whiskeyAbv').value = f.abv;
   if (f.polishingRate) document.getElementById('sakePolish').value = f.polishingRate;
   document.getElementById('sakeAgeable').checked = !!f.ageable;
+  formBottlingBaseline = { year: parseInt(f.vintage) || null, verified: !!f.bottlingYearVerified };
   if (f.notes) document.getElementById('wineNotes').value = f.notes;
   if (f.imageUrl) {
     const displayUrl = f.imageUrl.startsWith('data:') || f.imageUrl.startsWith('/') ? f.imageUrl : `/api/images/proxy?url=${encodeURIComponent(f.imageUrl)}`;
@@ -2910,6 +2953,7 @@ async function processFindImage(dataUrl) {
       polishingRate: data.polishingRate || null,
       polishingRateAuto: false,
       ageable: data.category === 'sake' && data.ageable === true,
+      bottlingYearVerified: data.bottlingYearVerified === true,
       notes: data.notes || '',
       communityScore: data.communityScore || null,
       imageUrl: await uploadBottleImage(dataUrl),
@@ -3022,7 +3066,8 @@ async function processScannerImage(dataUrl) {
 {
   "name": "full product name",
   "producer": "producer/brand/distillery/winery/brewery",
-  "vintage": year as number or null (for sake, the bottling year from 製造年月 on the label, e.g. "25.10" or "2025.10" → 2025, 令和7年 → 2025),
+  "vintage": year as number or null,
+  "bottlingDate": for sake only, the bottling date actually printed on the label (製造年月, "bottled", e.g. "25.10" → "2025-10", 令和7年10月 → "2025-10") as "YYYY-MM" or "YYYY"; null if it is not legible in the photo or not sake — never guess this,
   "type": one of "Red","White","Rosé","Sparkling","Champagne","Dessert","Fortified","Scotch","Bourbon","Irish","Japanese","Rye","Single Malt","Blended","Tennessee","Tequila","Mezcal","Junmai","Ginjo","Daiginjo","Nigori","Sparkling Sake","Sake","Rum","Cognac","Brandy","Gin","Vodka","Other Spirit" (for sake, map the full grade to the highest matching class: Junmai Daiginjo → "Daiginjo", Junmai Ginjo → "Ginjo" — read the kanji, e.g. 純米大吟醸 = Junmai Daiginjo; never downgrade a Daiginjo to "Junmai"),
   "category": "wine" or "whiskey" or "tequila" or "sake" or "spirit",
   "grape": "grape varietal, or rice type for sake, or grain/base ingredient for spirits" or null,
@@ -3062,11 +3107,8 @@ Use your knowledge to estimate price, critic score, drinking window, grape/rice 
       data.drinkUntil = data.vintage + (data.type === 'Red' ? 15 : data.type === 'White' ? 5 : 10);
     }
     if (data.category === 'sake') {
-      // Sake windows come from the bottling year, not the model's wine-style guess
-      data.ageable = data.ageable === true;
-      const sw = defaultSakeWindow(data.type, data.vintage, data.ageable);
-      data.drinkFrom = sw.from;
-      data.drinkUntil = sw.until;
+      // Sake windows come from the bottling date printed on the label, never from a guessed year
+      applySakeScanDates(data);
     } else if (data.category && data.category !== 'wine') {
       data.drinkFrom = null;
       data.drinkUntil = null;
@@ -3179,6 +3221,7 @@ function scannerAddAsFind() {
     polishingRate: d.polishingRate || null,
     polishingRateAuto: false,
     ageable: d.category === 'sake' && d.ageable === true,
+    bottlingYearVerified: d.bottlingYearVerified === true,
     notes: d.notes || '',
     communityScore: d.criticScore || d.communityScore || null,
     imageUrl: lastScanResult.imageUrl,
