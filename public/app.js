@@ -26,17 +26,19 @@ function isSpiritOrWhiskey(type) { return isWhiskey(type) || isTequila(type) || 
 // Distilled spirits keep indefinitely. Sake is brewed, so it fades like wine and gets a drink window.
 function hasNoDrinkWindow(type) { return isSpiritOrWhiskey(type) && !isSake(type); }
 // Years after bottling a sake stays at its best: delicate, cloudy and sparkling styles fade first.
-function sakeShelfYears(type) { return (type === 'Junmai' || type === 'Sake') ? 2 : 1; }
-function defaultSakeWindow(type, bottlingYear) {
+// Ageable sake (koshu, or blends built to mature in bottle) gets a long window instead.
+const SAKE_AGEABLE_YEARS = 10;
+function sakeShelfYears(type, ageable) { return ageable ? SAKE_AGEABLE_YEARS : (type === 'Junmai' || type === 'Sake') ? 2 : 1; }
+function defaultSakeWindow(type, bottlingYear, ageable) {
   const year = parseInt(bottlingYear) || null;
-  return year ? { from: year, until: year + sakeShelfYears(type) } : { from: null, until: null };
+  return year ? { from: year, until: year + sakeShelfYears(type, ageable) } : { from: null, until: null };
 }
 // Effective drink window: the saved years, or for sake a default derived from the bottling year.
 function getDrinkWindow(w) {
   let from = parseInt(w.drinkFrom) || null;
   let until = parseInt(w.drinkUntil) || null;
   if (isSake(w.type) && (!from || !until)) {
-    const d = defaultSakeWindow(w.type, w.vintage);
+    const d = defaultSakeWindow(w.type, w.vintage, w.ageable);
     if (!from) from = until && d.from ? Math.min(d.from, until) : d.from;
     if (!until) until = d.until && from ? Math.max(d.until, from) : d.until;
   }
@@ -1180,6 +1182,16 @@ function setAddCategory(cat, btn) {
   else sel.value = 'Red';
 }
 
+// Ticking "ageable" swaps the suggested window, so refill the inputs from the bottling year.
+function onSakeAgeableChange() {
+  const type = document.getElementById('wineType').value;
+  if (!isSake(type)) return;
+  const sw = defaultSakeWindow(type, document.getElementById('wineVintage').value, document.getElementById('sakeAgeable').checked);
+  if (!sw.from) return;
+  document.getElementById('wineDrinkFrom').value = sw.from;
+  document.getElementById('wineDrinkUntil').value = sw.until;
+}
+
 // ============ VIEW SWITCHING ============
 
 function switchView(view) {
@@ -1791,6 +1803,7 @@ function addBottle(event) {
     abv: isSW ? (parseFloat(document.getElementById('whiskeyAbv').value) || null) : null,
     polishingRate: isSake(type) ? (parseInt(document.getElementById('sakePolish').value) || null) : null,
     polishingRateAuto: false,
+    ageable: isSake(type) && document.getElementById('sakeAgeable').checked,
     currency: 'USD',
     size: '750ml',
     imageUrl: pendingBottleImage || null,
@@ -1895,6 +1908,7 @@ function editBottle(id) {
   if (w.age) document.getElementById('whiskeyAge').value = w.age;
   if (w.abv) document.getElementById('whiskeyAbv').value = w.abv;
   if (w.polishingRate) document.getElementById('sakePolish').value = w.polishingRate;
+  document.getElementById('sakeAgeable').checked = !!w.ageable;
 
   // Show existing bottle image
   if (w.imageUrl) {
@@ -2085,7 +2099,7 @@ function openWineModal(id) {
       <div class="modal-detail-item"><label>${w.size ? 'Size' : 'Location'}</label><div class="value">${escHTML(w.size || w.location || '—')}</div></div>
       ${hasNoDrinkWindow(w.type)
         ? `<div class="modal-detail-item"><label>Age Statement</label><div class="value">${w.age ? w.age + ' Years' : 'NAS'}</div></div>`
-        : `<div class="modal-detail-item"><label>Drink Window</label><div class="value">${win.from && win.until ? win.from + ' – ' + win.until : '—'} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
+        : `<div class="modal-detail-item"><label>Drink Window${w.ageable ? ' · Ageable' : ''}</label><div class="value">${win.from && win.until ? win.from + ' – ' + win.until : '—'} ${win.from || win.until ? `<span class="wine-status status-${status.class}" style="margin-left:6px;font-size:0.7rem;padding:0.1rem 0.4rem">${status.label}</span>` : ''}</div></div>`
       }
       <div class="modal-detail-item"><label>Rating</label><div class="value" style="color:var(--gold)">${w.rating ? '★'.repeat(w.rating) + '☆'.repeat(5 - w.rating) : '<span style="color:var(--text-muted)">Not rated</span>'}</div></div>
       <div class="modal-detail-item"><label>Purchase Price</label><div class="value">${purchasePrice ? currSym + purchasePrice.toFixed(0) : '—'}</div></div>
@@ -2356,6 +2370,7 @@ async function processLabelImage(dataUrl) {
   "age": age statement as number or null,
   "abv": ABV percentage as number or null,
   "polishingRate": rice polishing ratio (seimaibuai) percentage for sake (e.g. 50 = polished to 50%) as number, or null for non-sake,
+  "ageable": true only for sake made to mature in bottle (koshu / aged sake 古酒・熟成酒, or blends built for ageing such as IWA 5), otherwise false,
   "designation": "special designation/edition" or null,
   "size": "bottle size" or "750ml",
   "price": estimated retail price in USD as number or null,
@@ -2394,7 +2409,8 @@ Use your knowledge to estimate price, critic score, drinking window, grape/rice 
     }
     if (extracted.category === 'sake') {
       // Sake windows come from the bottling year, not the model's wine-style guess
-      const sw = defaultSakeWindow(extracted.type, extracted.vintage);
+      extracted.ageable = extracted.ageable === true;
+      const sw = defaultSakeWindow(extracted.type, extracted.vintage, extracted.ageable);
       extracted.drinkFrom = sw.from;
       extracted.drinkUntil = sw.until;
     } else if (extracted.category !== 'wine') {
@@ -2492,6 +2508,7 @@ function populateFormFromScan(data) {
   if (data.age) document.getElementById('whiskeyAge').value = data.age;
   if (data.abv) document.getElementById('whiskeyAbv').value = data.abv;
   if (data.polishingRate) document.getElementById('sakePolish').value = data.polishingRate;
+  document.getElementById('sakeAgeable').checked = !!data.ageable;
   if (data.notes) document.getElementById('wineNotes').value = data.notes;
   // Store AI-estimated critic score (out of 100)
   pendingScanRating = data.criticScore ? Math.min(100, Math.max(1, Math.round(data.criticScore))) : null;
@@ -2755,6 +2772,7 @@ function addFindToCellar(id) {
   if (f.region) document.getElementById('wineRegion').value = f.region;
   if (f.abv) document.getElementById('whiskeyAbv').value = f.abv;
   if (f.polishingRate) document.getElementById('sakePolish').value = f.polishingRate;
+  document.getElementById('sakeAgeable').checked = !!f.ageable;
   if (f.notes) document.getElementById('wineNotes').value = f.notes;
   if (f.imageUrl) {
     const displayUrl = f.imageUrl.startsWith('data:') || f.imageUrl.startsWith('/') ? f.imageUrl : `/api/images/proxy?url=${encodeURIComponent(f.imageUrl)}`;
@@ -2891,6 +2909,7 @@ async function processFindImage(dataUrl) {
       abv: data.abv || null,
       polishingRate: data.polishingRate || null,
       polishingRateAuto: false,
+      ageable: data.category === 'sake' && data.ageable === true,
       notes: data.notes || '',
       communityScore: data.communityScore || null,
       imageUrl: await uploadBottleImage(dataUrl),
@@ -3011,6 +3030,7 @@ async function processScannerImage(dataUrl) {
   "age": age statement as number or null,
   "abv": ABV percentage as number or null,
   "polishingRate": rice polishing ratio (seimaibuai) percentage for sake (e.g. 50 = polished to 50%) as number, or null for non-sake,
+  "ageable": true only for sake made to mature in bottle (koshu / aged sake 古酒・熟成酒, or blends built for ageing such as IWA 5), otherwise false,
   "designation": "special designation/edition" or null,
   "size": "bottle size" or "750ml",
   "price": estimated retail price in USD as number or null,
@@ -3043,7 +3063,8 @@ Use your knowledge to estimate price, critic score, drinking window, grape/rice 
     }
     if (data.category === 'sake') {
       // Sake windows come from the bottling year, not the model's wine-style guess
-      const sw = defaultSakeWindow(data.type, data.vintage);
+      data.ageable = data.ageable === true;
+      const sw = defaultSakeWindow(data.type, data.vintage, data.ageable);
       data.drinkFrom = sw.from;
       data.drinkUntil = sw.until;
     } else if (data.category && data.category !== 'wine') {
@@ -3157,6 +3178,7 @@ function scannerAddAsFind() {
     abv: d.abv || null,
     polishingRate: d.polishingRate || null,
     polishingRateAuto: false,
+    ageable: d.category === 'sake' && d.ageable === true,
     notes: d.notes || '',
     communityScore: d.criticScore || d.communityScore || null,
     imageUrl: lastScanResult.imageUrl,

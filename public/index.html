@@ -548,6 +548,14 @@
               <input type="number" id="sakePolish" placeholder="e.g. 50" min="1" max="100">
             </div>
 
+            <div class="form-group sake-field" id="ageableField" style="display:none">
+              <label>Ageing</label>
+              <label style="display:flex;align-items:center;gap:0.5rem;font-weight:400;text-transform:none;letter-spacing:0;cursor:pointer">
+                <input type="checkbox" id="sakeAgeable" onchange="onSakeAgeableChange()" style="width:auto">
+                Ageable (koshu or built to mature) &mdash; 10-year drink window
+              </label>
+            </div>
+
             <div class="form-group">
               <label>Quantity</label>
               <input type="number" id="wineQuantity" value="1" min="1" max="999">
